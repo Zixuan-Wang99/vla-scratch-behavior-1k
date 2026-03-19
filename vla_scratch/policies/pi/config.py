@@ -94,7 +94,7 @@ pi_qwen_config = PiConfig(
             "_target_": "vla_scratch.policies.modules.vlm_bridge.qwen.processor.QwenProcessor",
             "processor_class": "Qwen3VLProcessor",
             "model_id": "Qwen/Qwen3-VL-2B-Instruct",
-            "max_length": 180,
+            "max_length": 512,
             # WARN: select this based on your image sizes and prompt lengths, try to make it minimum as possible because if impacts iteration time a lot!
             "padding": "max_length",
         }
