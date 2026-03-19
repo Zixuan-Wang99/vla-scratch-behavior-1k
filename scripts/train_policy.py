@@ -44,7 +44,6 @@ from vla_scratch.utils.checkpoint import (
 )
 import vla_scratch.configs  # noqa: F401
 
-
 if TYPE_CHECKING:
     from vla_scratch.transforms.data_types import DataSample
     from vla_scratch.policies.base import BasePolicy
@@ -76,7 +75,7 @@ class TrainConfig:
 
     # data loader
     num_workers: int = 4
-    prefetch_factor: int = 2
+    prefetch_factor: int = 4
     split_seed: int = 42
     epoch_iterator: str = "eager"  # "prefetch" or "eager"
     # optimization

@@ -62,3 +62,33 @@ behavior_config = BehaviorConfig()
 
 cs = ConfigStore.instance()
 cs.store(name="behavior-1k", node=behavior_config, group="data")
+
+
+
+@dataclass
+class BehaviorPreprocessedConfig(DataConfig):
+    """Configuration for loading preprocessed BEHAVIOR-1K data (safetensors format).
+    
+    Use this config with `data=behavior-1k-fast` to skip runtime video decoding.
+    Requires running p0_preprocess_behavior.py first.
+    """
+    _target_: str = "vla_scratch.datasets.behavior.dataset_fast.BehaviorPreprocessedDataset"
+    
+    # Path to the preprocessed safetensors directory
+    preprocessed_root: str = "/mnt/bn/navigation-vla-data-1/mobile_manipulation/preproess_behavior_datasets/"
+    
+    action_horizon: int = 10
+    state_history: int = 1
+
+    cameras: List[str] = field(
+        default_factory=lambda: ["head", "left_wrist", "right_wrist"]
+    )
+    # Normalization stats (same as original BehaviorConfig)
+    norm_stats_path: Optional[str] = None
+
+
+# Register with Hydra — use `data=behavior-1k-fast`
+behavior_fast_config = BehaviorPreprocessedConfig()
+
+cs = ConfigStore.instance()
+cs.store(name="behavior-1k-fast", node=behavior_fast_config, group="data")
