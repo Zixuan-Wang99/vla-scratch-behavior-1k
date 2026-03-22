@@ -1,3 +1,13 @@
+"""
+PiPolicy - main policy module for VLA training.
+
+=== MODIFIED: Added debug logging for subtask CE loss verification ===
+- Debug logging tracks loss components and model I/O shapes every N steps
+- The subtask CE loss is computed naturally via the existing bridge.encode() path
+  because subtask text is now placed in generation_answer (assistant content)
+- No structural changes to loss computation; only added periodic logging
+"""
+import logging
 import time
 from typing import Tuple, TYPE_CHECKING, Dict
 import einops
@@ -40,6 +50,13 @@ if TYPE_CHECKING:
     from vla_scratch.policies.modules.vlm_bridge.base import VLMOutputs
     from vla_scratch.policies.pi.config import PiConfig
     from vla_scratch.transforms.data_types import Observation, DataSample
+
+logger = logging.getLogger(__name__)
+
+# === Debug flag: set to True to enable verbose loss/shape logging ===
+# Set to False in production to eliminate overhead
+DEBUG_SUBTASK_LOSS = True
+DEBUG_LOG_INTERVAL = 50  # Log every N steps
 
 
 class SuffixInput(TensorClass):
@@ -166,6 +183,9 @@ class PiPolicy(BasePolicy):
             device=param_device,
         )
 
+        # === Debug step counter (NEW) ===
+        self._debug_step = 0
+
     def initialize_weights(self):
         if self.config.suffix_add_pos_emb:
             nn.init.normal_(
@@ -233,6 +253,8 @@ class PiPolicy(BasePolicy):
             extra_att = self.obs_registers_att_masks
 
         # Bridge handles model-specific preprocessing + transformer forward
+        # NOTE: ce_loss now includes subtask tokens because subtask text is
+        # in generation_answer (assistant content), covered by assistant_content_mask
         ce_loss, vlm_outputs, log_dict = self.vlm_bridge.encode(
             observation=observation,
             extra_embs=extra_embs,
@@ -318,6 +340,8 @@ class PiPolicy(BasePolicy):
         self,
         data_sample: "DataSample",
     ) -> Tuple[torch.Tensor, Dict]:
+        self._debug_step += 1
+
         torch.cuda.nvtx.range_push("Model Encode Prefix")
         ce_loss, vlm_outputs, log_dict_prefix = self.encode_prefix(
             observation=data_sample.observation
@@ -370,6 +394,57 @@ class PiPolicy(BasePolicy):
         loss = flow_mse + self.config.ce_loss_weight * ce_loss
 
         log_dict = {**log_dict_prefix, **log_dict_suffix}
+
+        # === DEBUG: Periodic verbose logging of loss components (NEW) ===
+        # This verifies that:
+        # 1. ce_loss > 0 when subtask data is present (subtask tokens in assistant content)
+        # 2. ce_loss ≈ 0 when subtask data is absent (empty assistant content)
+        # 3. accuracy trends upward during training (model learns subtask prediction)
+        # 4. Input shapes are correct
+        if DEBUG_SUBTASK_LOSS and self._debug_step % DEBUG_LOG_INTERVAL == 1:
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            if rank == 0:
+                ce_val = log_dict.get("loss/ce_loss", torch.tensor(0.0))
+                acc_val = log_dict.get("loss/accuracy", torch.tensor(0.0))
+                flow_val = log_dict.get("loss/flow_mse", torch.tensor(0.0))
+
+                ce_f = ce_val.item() if isinstance(ce_val, torch.Tensor) else ce_val
+                acc_f = acc_val.item() if isinstance(acc_val, torch.Tensor) else acc_val
+                flow_f = flow_val.item() if isinstance(flow_val, torch.Tensor) else flow_val
+                loss_f = loss.item() if isinstance(loss, torch.Tensor) else loss
+
+                logger.info(
+                    f"[DEBUG step={self._debug_step}] "
+                    f"total_loss={loss_f:.6f} | "
+                    f"flow_mse={flow_f:.6f} | "
+                    f"ce_loss={ce_f:.6f} (includes subtask) | "
+                    f"accuracy={acc_f:.4f} | "
+                    f"ce_loss_weight={self.config.ce_loss_weight}"
+                )
+
+                # Log task & generation_answer to verify subtask is present
+                task_str = data_sample.observation.task
+                gen_answer = data_sample.observation.generation_answer
+                if isinstance(task_str, (list, tuple)):
+                    task_str = task_str[0] if task_str else ""
+                if isinstance(gen_answer, (list, tuple)):
+                    gen_answer = gen_answer[0] if gen_answer else ""
+                logger.info(
+                    f"[DEBUG I/O] task='{str(task_str)[:200]}' | "
+                    f"generation_answer='{str(gen_answer)[:200]}'"
+                )
+
+                # Log input/output tensor shapes
+                if data_sample.action_chunk is not None:
+                    logger.info(
+                        f"[DEBUG shapes] "
+                        f"actions={data_sample.action_chunk.actions.shape} | "
+                        f"state={data_sample.observation.state.shape} | "
+                        f"images={data_sample.observation.images.shape}"
+                    )
+
+        # Add total loss to log_dict for wandb tracking
+        log_dict["loss/total"] = loss.detach() if isinstance(loss, torch.Tensor) else torch.tensor(loss)
 
         return loss, log_dict
 

@@ -44,6 +44,7 @@ import packaging.version
 import torch as th
 from torch.utils.data import Dataset
 from torch.utils.data import get_worker_info
+import traceback     
 
 ANNOTATIONS_PATH = "annotations"
 ORCHESTRATORS_PATH = "orchestrators"
@@ -243,71 +244,114 @@ class BehaviorLeRobotDataset(LeRobotDataset):
 
         self.skill_subtask_sizes = {}
         self.skill_subtask_texts = {}
-        try:
-            for ep_id, ann in self.meta.annotations.items():
-                if "skill_annotation" not in ann:
+        _n_skill = 0
+        _n_prim_only = 0
+        for ep_id, ann in self.meta.annotations.items():
+            try:
+                has_skill = "skill_annotation" in ann
+                has_prim = "primitive_annotation" in ann and len(ann["primitive_annotation"]) > 0
+
+                if not has_skill and not has_prim:
                     continue
-                skills = ann["skill_annotation"]
-                primitives = ann.get("primitive_annotation", [])
 
-                # 从 skill_annotation 提取 (start, end, text)
-                skill_spans = []
-                for skill_entry in skills:
-                    frame_dur = skill_entry["frame_duration"]
-                    s = frame_dur[0] if not isinstance(frame_dur[0], list) else frame_dur[0][0]
-                    e = frame_dur[1] if not isinstance(frame_dur[0], list) else frame_dur[-1][1]
-                    while isinstance(s, list):
-                        s = s[0]
-                    while isinstance(e, list):
-                        e = e[-1]
-                    s, e = int(s), int(e)
-                    text = skill_annotation_to_subtask(skill_entry)
-                    skill_spans.append((s, e, text))
+                if has_skill:
+                    # ── Primary path: skill_annotation + primitive gap-fill ──
+                    # （这部分和之前完全一样，只是修复了 obj_name_map 参数）
+                    _n_skill += 1
+                    skills = ann["skill_annotation"]
+                    primitives = ann.get("primitive_annotation", [])
 
-                # 按 start 排序
-                skill_spans.sort(key=lambda x: x[0])
+                    skill_spans = []
+                    for skill_entry in skills:
+                        # frame_dur = skill_entry["frame_duration"]
+                        # s = frame_dur[0] if not isinstance(frame_dur[0], list) else frame_dur[0][0]
+                        # e = frame_dur[1] if not isinstance(frame_dur[0], list) else frame_dur[-1][1]
+                        # while isinstance(s, list):
+                        #     s = s[0]
+                        # while isinstance(e, list):
+                        #     e = e[-1]
+                        # s, e = int(s), int(e)
+                        s, e = _parse_frame_duration(skill_entry["frame_duration"])
+                        text = skill_annotation_to_subtask(skill_entry, self._obj_name_map)
+                        skill_spans.append((s, e, text))
 
-                # 构建 primitive 区间索引，用于填补间隙 
-                prim_spans = []
-                for prim_entry in primitives:
-                    pf = prim_entry["frame_duration"]
-                    ps = pf[0] if not isinstance(pf[0], list) else pf[0][0]
-                    pe = pf[1] if not isinstance(pf[0], list) else pf[-1][1]
-                    while isinstance(ps, list):
-                        ps = ps[0]
-                    while isinstance(pe, list):
-                        pe = pe[-1]
-                    ps, pe = int(ps), int(pe)
-                    prim_spans.append((ps, pe, prim_entry))
+                    skill_spans.sort(key=lambda x: x[0])
 
-                # 填补间隙，生成连续的 end_frames / subtask_texts
-                end_frames = []
-                subtask_texts = []
-                prev_end = -1  # 上一段的结束帧
+                    prim_spans = []
+                    for prim_entry in primitives:
+                        # pf = prim_entry["frame_duration"]
+                        # ps = pf[0] if not isinstance(pf[0], list) else pf[0][0]
+                        # pe = pf[1] if not isinstance(pf[0], list) else pf[-1][1]
+                        # while isinstance(ps, list):
+                        #     ps = ps[0]
+                        # while isinstance(pe, list):
+                        #     pe = pe[-1]
+                        # ps, pe = int(ps), int(pe)
+                        ps, pe = _parse_frame_duration(prim_entry["frame_duration"])
+                        prim_spans.append((ps, pe, prim_entry))
 
-                for s, e, text in skill_spans:
-                    if s > prev_end + 1 and prev_end >= 0:
-                        gap_start, gap_end = prev_end + 1, s - 1
-                        # 在 primitive_annotation 中找覆盖此间隙的 primitive
-                        gap_text = None
-                        for ps, pe, prim_entry in prim_spans:
-                            if ps <= gap_start and pe >= gap_end:
-                                gap_text = skill_annotation_to_subtask(prim_entry)
-                                break
-                        if gap_text is None:
-                            gap_text = subtask_texts[-1] if subtask_texts else text
-                        end_frames.append(gap_end)
-                        subtask_texts.append(gap_text)
+                    end_frames = []
+                    subtask_texts = []
+                    prev_end = -1
 
-                    end_frames.append(e)
-                    subtask_texts.append(text)
-                    prev_end = e
+                    for s, e, text in skill_spans:
+                        if s > prev_end + 1 and prev_end >= 0:
+                            gap_start, gap_end = prev_end + 1, s - 1
+                            gap_text = None
+                            for ps, pe, prim_entry in prim_spans:
+                                if ps <= gap_start and pe >= gap_end:
+                                    gap_text = skill_annotation_to_subtask(prim_entry, self._obj_name_map)
+                                    break
+                            if gap_text is None:
+                                gap_text = subtask_texts[-1] if subtask_texts else text
+                            end_frames.append(gap_end)
+                            subtask_texts.append(gap_text)
 
-                self.skill_subtask_sizes[ep_id] = end_frames
-                self.skill_subtask_texts[ep_id] = subtask_texts
-                
-        except Exception as e:
-            print(f"[warn] {self.repo_id} failed to build skill subtask lookup: {e}")
+                        end_frames.append(e)
+                        subtask_texts.append(text)
+                        prev_end = e
+
+                else:
+                    _n_prim_only += 1
+                    primitives = ann["primitive_annotation"]
+
+                    prim_spans = []
+                    for prim_entry in primitives:
+                        # pf = prim_entry["frame_duration"]
+                        # ps = pf[0] if not isinstance(pf[0], list) else pf[0][0]
+                        # pe = pf[1] if not isinstance(pf[0], list) else pf[-1][1]
+                        # while isinstance(ps, list):
+                        #     ps = ps[0]
+                        # while isinstance(pe, list):
+                        #     pe = pe[-1]
+                        # ps, pe = int(ps), int(pe)
+                        ps, pe = _parse_frame_duration(prim_entry["frame_duration"])
+
+                        text = skill_annotation_to_subtask(prim_entry, self._obj_name_map)
+                        prim_spans.append((ps, pe, text))
+
+                    prim_spans.sort(key=lambda x: x[0])
+
+                    end_frames = []
+                    subtask_texts = []
+                    for ps, pe, text in prim_spans:
+                        end_frames.append(pe)
+                        subtask_texts.append(text)
+
+                # ── 两条路径共用：写入 lookup 字典 ──
+                if end_frames:
+                    self.skill_subtask_sizes[ep_id] = end_frames
+                    self.skill_subtask_texts[ep_id] = subtask_texts
+
+            except Exception as e:
+                print(f"[warn] {self.repo_id} ep_id={ep_id} failed to build subtask: {e}")
+
+        print(
+            f"[info] {self.repo_id} subtask lookup: "
+            f"{_n_skill} eps with skill_annotation, "
+            f"{_n_prim_only} eps with primitive_annotation only, "
+            f"{len(self.skill_subtask_sizes)} eps total in lookup"
+        )
 
         self.omnigibson_mapping = {ep_idx: defaultdict(dict) for ep_idx in self.episodes}
 
@@ -1072,26 +1116,72 @@ def build_object_name_mapping(annotations: dict) -> dict:
                     raw_ids.update(s for s in obj_id if isinstance(s, str))
     return {raw_id: _clean_object_name(raw_id) for raw_id in raw_ids}
 
+def _parse_frame_duration(frame_dur) -> tuple[int, int]:
+    """Parse frame_duration in all known formats from BEHAVIOR-1K annotations.
+
+    Handles:
+    - int/float            : 100           → (0, 100)
+    - [start, end]         : [0, 649]      → (0, 649)
+    - [[s1,e1], [s2,e2]]  : [[0,50],[50,100]] → (0, 100)
+    - [[s1,e1], end_int]   : [[8091,8539], 10420] → (8091, 10420)  ← mixed format
+    - [start_int, [s2,e2]] : [100, [200,300]]     → (100, 300)     ← mixed format
+    """
+    # Bare scalar
+    if isinstance(frame_dur, (int, float)):
+        return 0, int(frame_dur)
+
+    # Extract start from first element
+    first = frame_dur[0]
+    if isinstance(first, (list, tuple)):
+        s = first[0]
+    else:
+        s = first
+
+    # Extract end from last element
+    last = frame_dur[-1]
+    if isinstance(last, (list, tuple)):
+        e = last[-1]
+    else:
+        e = last
+
+    # Unwrap any remaining nesting
+    while isinstance(s, (list, tuple)):
+        s = s[0]
+    while isinstance(e, (list, tuple)):
+        e = e[-1]
+
+    return int(s), int(e)
+
 def skill_annotation_to_subtask(skill_entry: dict, obj_name_map: dict) -> str:
     """Convert a single skill_annotation entry to a subtask text string."""
 
-    if "skill_description" in skill_entry:
-        skill_desc = skill_entry["skill_description"][0].strip()
-    elif "primitive_description" in skill_entry:
-        skill_desc = skill_entry["primitive_description"][0].strip()
+    def _as_list(val):
+        """Ensure val is a list. Bare int/float/str -> [val], None -> []."""
+        if val is None:
+            return []
+        if isinstance(val, (list, tuple)):
+            return list(val)
+        return [val]
+
+    skill_desc_list = _as_list(skill_entry.get("skill_description"))
+    prim_desc_list = _as_list(skill_entry.get("primitive_description"))
+
+    if skill_desc_list and isinstance(skill_desc_list[0], str):
+        skill_desc = skill_desc_list[0].strip()
+    elif prim_desc_list and isinstance(prim_desc_list[0], str):
+        skill_desc = prim_desc_list[0].strip()
     else:
         return "unknown"
-    # skill_desc = skill_entry["skill_description"][0].strip()
 
-    # 安全提取 object_id（处理嵌套列表）
-    raw_obj_list = skill_entry.get("object_id", [])
+    # 安全提取 object_id（处理嵌套列表、裸 int 等）
+    raw_obj_list = _as_list(skill_entry.get("object_id"))
     if raw_obj_list and isinstance(raw_obj_list[0], list):
         raw_objects = raw_obj_list[0]
     else:
         raw_objects = raw_obj_list
 
-    manipulating = skill_entry.get("manipulating_object_id", [])
-    memory_prefix = skill_entry.get("memory_prefix", [])
+    manipulating = _as_list(skill_entry.get("manipulating_object_id"))
+    memory_prefix = _as_list(skill_entry.get("memory_prefix"))
 
     def _clean(raw_id):
         return obj_name_map.get(raw_id, _clean_object_name(raw_id))
@@ -1121,7 +1211,7 @@ def skill_annotation_to_subtask(skill_entry: dict, obj_name_map: dict) -> str:
         main_obj = clean_objects[0]
         remaining = clean_objects[1:]
 
-    prefix_str = f" {memory_prefix[0]}" if memory_prefix else ""
+    prefix_str = f" {memory_prefix[0]}" if memory_prefix and isinstance(memory_prefix[0], str) else ""
 
     parts = [f"{verb} {main_obj}{prefix_str}"]
     for i, prep in enumerate(preps):

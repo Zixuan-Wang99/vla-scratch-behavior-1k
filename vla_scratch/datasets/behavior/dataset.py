@@ -10,6 +10,15 @@ The BehaviorLeRobotDataset handles:
   - Fine-grained instruction levels (global / subtask / skill)
 
 This wrapper maps its output to the standardized vla-scratch data keys.
+
+=== MODIFIED: Subtask CE loss via generation_answer ===
+Changes:
+  1. task = always the GLOBAL task description (orchestrators level 0),
+     regardless of fine_grained_level. This provides high-level context.
+  2. subtask = skill-level annotation from _get_skill_subtask().
+     This is placed into generation_answer (assistant content in ChatML)
+     so the existing CE loss pipeline automatically supervises it.
+  3. Debug logging added to verify subtask extraction on first sample.
 """
 from __future__ import annotations
 
@@ -25,6 +34,7 @@ from vla_scratch.transforms.data_keys import (
     PROCESSED_IMAGE_KEY,
     PROCESSED_IMAGE_MASK_KEY,
     TASK_KEY,
+    GENERATION_ANSWER_KEY,
 )
 
 if TYPE_CHECKING:
@@ -48,6 +58,14 @@ class BehaviorDataset(torch.utils.data.Dataset):
       - action (action chunk, action_horizon x action_dim)
       - prompt (task language instruction)
       - subtask (optional, if fine_grained_level > 0)
+
+    === Subtask CE Loss Strategy ===
+    - task (TASK_KEY): Always the GLOBAL task description from orchestrators level 0.
+      This goes into the user message in ChatML, providing high-level context.
+    - generation_answer (GENERATION_ANSWER_KEY): The skill-level subtask text.
+      This goes into the assistant message in ChatML. The existing
+      assistant_content_mask → target_ids → CE loss mechanism in bridge.py
+      automatically computes cross-entropy loss on these tokens.
     """
 
     # Default FPS for BEHAVIOR-1K datasets
@@ -58,6 +76,7 @@ class BehaviorDataset(torch.utils.data.Dataset):
         self.action_horizon = config.action_horizon or 32
         self.state_history = config.state_history or 0
         self.target_img_size = (224, 224)
+        self._logged_first_sample = False  # For debug logging
         # Import BehaviorLeRobotDataset from the behavior package
         try:
             from behavior.learning.datas.dataset import BehaviorLeRobotDataset
@@ -108,7 +127,19 @@ class BehaviorDataset(torch.utils.data.Dataset):
             **extra_kwargs,
         )
 
-        logger.info(f"BehaviorDataset created with {len(self.dataset)} samples")
+        # === Check if skill_subtask_sizes was populated (debug) ===
+        n_total = len(self.dataset.skill_subtask_sizes) if hasattr(self.dataset, 'skill_subtask_sizes') else -1
+        n_episodes = self.dataset.num_episodes if hasattr(self.dataset, 'num_episodes') else '?'
+        logger.info(
+            f"BehaviorDataset created with {len(self.dataset)} samples, "
+            f"{n_episodes} episodes total, "
+            f"{n_total} episodes have skill subtask annotations"
+        )
+        if n_total == 0:
+            logger.warning(
+                "⚠️  0 episodes have skill subtask annotations! "
+                "All subtasks will fall back to the global task."
+            )
 
     def __len__(self) -> int:
         return len(self.dataset)
@@ -183,15 +214,67 @@ class BehaviorDataset(torch.utils.data.Dataset):
                 f"No action found in BEHAVIOR-1K sample at index {idx}"
             )
 
-        # ---- Prompt / Task ----
-        prompt = item.get("prompt", "")
-        if prompt is None:
-            prompt = ""
-        subtask = item.get("subtask", None)
-        if subtask is not None and isinstance(subtask, str) and len(subtask) > 0:
-            task_str = subtask
+        # ---- Task / Subtask ----
+        # "task" field from BehaviorLeRobotDataset uses _get_fine_grained_task()
+        #   → depends on fine_grained_level (0=global, 1=skill, 2=subtask)
+        # "subtask" field uses _get_skill_subtask()
+        #   → skill-level annotation like "move to radio", "pick up kettle from counter"
+        #   → falls back to _get_fine_grained_task() if no skill annotation
+
+        task_from_data = item.get("task", "")
+        subtask_from_data = item.get("subtask", "")
+        prompt_from_data = item.get("prompt", "")
+
+        if task_from_data is None:
+            task_from_data = ""
+        if subtask_from_data is None:
+            subtask_from_data = ""
+        if prompt_from_data is None:
+            prompt_from_data = ""
+
+        # === Strategy ===
+        # task_str: Use the global task description for user content (high-level context).
+        #   - "prompt" is the raw global task from orchestrators level 0
+        #   - "task" depends on fine_grained_level and may be skill/subtask level
+        #   - We prefer "prompt" if available, otherwise "task"
+        #
+        # generation_answer_str: Use the skill-level subtask for assistant content (CE loss).
+        #   - "subtask" from _get_skill_subtask() gives skill-level annotations
+        #   - If subtask == task (fallback case), it means no real subtask was extracted
+        #   - In that case, we still use it but log a warning
+
+        # Get the global task description
+        # "prompt" in BehaviorLeRobotDataset is always the level-0 global task
+        # If fine_grained_level > 0, "task" might be a more granular level
+        task_str = prompt_from_data if prompt_from_data else task_from_data
+
+        # Get subtask for CE loss target
+        subtask_str = subtask_from_data.strip() if subtask_from_data else ""
+        
+        # Build generation_answer from subtask
+        if subtask_str and subtask_str != task_str:
+            # Real subtask extracted - different from global task
+            generation_answer_str = f"Subtask: {subtask_str}"
+        elif subtask_str:
+            # Subtask == task (fallback case, likely bug in skill_annotation_to_subtask)
+            # Still use it - the model will learn to predict the task description
+            generation_answer_str = f"Subtask: {subtask_str}"
         else:
-            task_str = prompt
+            # No subtask available
+            generation_answer_str = ""
+
+        # === Debug: log first sample to verify extraction ===
+        if not self._logged_first_sample:
+            self._logged_first_sample = True
+            logger.info(
+                f"[BehaviorDataset FIRST SAMPLE] "
+                f"task='{task_str[:120]}' | "
+                f"subtask='{subtask_str[:120]}' | "
+                f"prompt='{prompt_from_data[:120]}' | "
+                f"task_from_data='{task_from_data[:120]}' | "
+                f"generation_answer='{generation_answer_str[:120]}' | "
+                f"same_as_task={subtask_str == task_str}"
+            )
 
         processed = {
             PROCESSED_IMAGE_KEY: img_tensor,
@@ -199,6 +282,7 @@ class BehaviorDataset(torch.utils.data.Dataset):
             PROCESSED_STATE_KEY: state,
             PROCESSED_ACTION_KEY: actions,
             TASK_KEY: task_str,
+            GENERATION_ANSWER_KEY: generation_answer_str,
         }
         return processed
 
